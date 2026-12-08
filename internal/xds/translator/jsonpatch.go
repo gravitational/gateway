@@ -40,6 +40,10 @@ func (t typedName) String() string {
 
 // processJSONPatches applies each JSONPatch to the Xds Resources for a specific type.
 func processJSONPatches(ctx context.Context, tCtx *types.ResourceVersionTable, envoyPatchPolicies []*ir.EnvoyPatchPolicy) error {
+	return processJSONPatchesWithListenerPatches(ctx, tCtx, envoyPatchPolicies, true)
+}
+
+func processJSONPatchesWithListenerPatches(ctx context.Context, tCtx *types.ResourceVersionTable, envoyPatchPolicies []*ir.EnvoyPatchPolicy, enableListenerPatches bool) error {
 	// Marshalling, patching and re-validating the xDS resources can dominate the
 	// xDS translation time when there are many EnvoyPatchPolicies or expensive
 	// JSON patches, so this phase gets its own span to make its share of
@@ -61,6 +65,7 @@ func processJSONPatches(ctx context.Context, tCtx *types.ResourceVersionTable, e
 		applied  int
 		notFound int
 	)
+	listenerPatches := make(listenerPatchState)
 
 	for _, e := range envoyPatchPolicies {
 		var (
@@ -149,6 +154,19 @@ func processJSONPatches(ctx context.Context, tCtx *types.ResourceVersionTable, e
 				tErr := fmt.Errorf("secret name %q is reserved for the system trust store and cannot be modified by patches", SystemTrustStoreSecretName)
 				tErrs = errors.Join(tErrs, tErr)
 				continue
+			}
+
+			// Apply supported listener edits directly to avoid converting the whole
+			// listener to and from JSON for every patch. Other patches use JSON below.
+			listener, isListener := dest.(*listenerv3.Listener)
+			if enableListenerPatches && isListener && listenerPatches.tryListenerPatch(listener, p.Operation) {
+				applied++
+				continue
+			}
+			// A successful JSON patch can change a previously safe listener.
+			// Listeners already deemed unsafe can remain on the JSON path.
+			if isListener && listenerPatches[listener] {
+				delete(listenerPatches, listener)
 			}
 
 			resourceJSON, err = jsonMarshalOpts.Marshal(dest)
